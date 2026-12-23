@@ -73,6 +73,9 @@ class SnapshotTest(unittest.TestCase):
         self.output = self.root / "published"
         self.state = {"assets": [], "downloads": {}, "metadata": {}}
         self.rows = []
+        # Every capture seeds the required Windows target, so the upstream
+        # fixture always lists it even when the base manifest predates it.
+        self.windows_row = self.add_windows_upstream()
 
     def cli(self, *args):
         self.manifest.write_text("\n".join(self.rows) + "\n", encoding="utf-8")
@@ -103,6 +106,29 @@ class SnapshotTest(unittest.TestCase):
             str(self.output),
             *extra,
         )
+
+    def add_windows_upstream(self, entries=None):
+        basename = "WezTerm-windows-nightly.zip"
+        url = f"{NIGHTLY}/{basename}"
+        artifact = self.assets / basename
+        if entries is None:
+            entries = [
+                f"WezTerm-windows-{NEW_VERSION}/wezterm.exe",
+                f"WezTerm-windows-{NEW_VERSION}/wezterm-gui.exe",
+            ]
+        with zipfile.ZipFile(artifact, "w") as archive:
+            for entry in entries:
+                archive.writestr(entry, b"executable fixture")
+        checksum = hashlib.sha256(artifact.read_bytes()).hexdigest()
+        self.state["assets"] = [
+            asset for asset in self.state["assets"] if asset["name"] != basename
+        ]
+        self.state["assets"].append(
+            {"name": basename, "browser_download_url": url,
+             "digest": f"sha256:{checksum}"}
+        )
+        self.state["downloads"][url] = basename
+        return f"windows-x86_64 {NEW_VERSION} {checksum} {url}"
 
     def add_nightly(self, target, basename, metadata=None):
         url = f"{NIGHTLY}/{basename}"
@@ -163,6 +189,7 @@ class SnapshotTest(unittest.TestCase):
             )
         )
         rows.extend(self.add_rpms())
+        rows.append(self.windows_row)
         result = self.capture()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.read_rows("snapshot.lock"), rows)
@@ -200,7 +227,7 @@ class SnapshotTest(unittest.TestCase):
         self.state["assets"] = []
         result = self.capture("--nightly-metadata", str(metadata))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.read_rows("snapshot.lock"), [row])
+        self.assertEqual(self.read_rows("snapshot.lock"), [row, self.windows_row])
 
     def test_capture_rejects_mixed_rpm_versions(self):
         self.add_rpms(gui_version=OLD_VERSION)
@@ -247,6 +274,40 @@ class SnapshotTest(unittest.TestCase):
         self.assertIn("output already exists", result.stderr)
         self.assertEqual(marker.read_text(encoding="utf-8"), "existing data")
         self.assertEqual(list(self.output.iterdir()), [marker])
+
+    def test_capture_seeds_windows_when_base_predates_it(self):
+        self.add_nightly("macos", "WezTerm-macos-nightly.zip")
+        result = self.capture()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = self.read_rows("snapshot.lock")
+        self.assertEqual(rows[-1], self.windows_row)
+        self.assertTrue((self.output / "WezTerm-windows-nightly.zip").exists())
+        self.assertIn(self.windows_row.split()[2], (self.output / "SHA256SUMS").read_text())
+
+    def test_capture_updates_windows_already_in_base(self):
+        url = f"{NIGHTLY}/WezTerm-windows-nightly.zip"
+        self.rows.append(f"windows-x86_64 {OLD_VERSION} {OLD_SHA256} {url}")
+        result = self.capture()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.read_rows("snapshot.lock"), [self.windows_row])
+
+    def test_capture_rejects_windows_zip_traversal_and_split_layout(self):
+        self.add_nightly("macos", "WezTerm-macos-nightly.zip")
+        for entries in (
+            [f"WezTerm-windows-{NEW_VERSION}/wezterm.exe",
+             f"WezTerm-windows-{NEW_VERSION}/wezterm-gui.exe",
+             "../evil.exe"],
+            [f"WezTerm-windows-{NEW_VERSION}/wezterm.exe",
+             f"WezTerm-windows-{OLD_VERSION}/wezterm-gui.exe"],
+            [f"WezTerm-windows-{NEW_VERSION}/wezterm.exe"],
+            ["wezterm.exe", "wezterm-gui.exe"],
+        ):
+            with self.subTest(entries=entries):
+                self.add_windows_upstream(entries)
+                result = self.capture()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("WezTerm-windows-nightly.zip", result.stderr)
+                self.assertFalse(self.output.exists())
 
     def test_lock_rewrites_only_urls(self):
         self.add_nightly("macos", "WezTerm-macos-nightly.zip")
@@ -448,6 +509,46 @@ class OrderingAndGuardTest(unittest.TestCase):
         )
         self.assertEqual(code, 0)
         self.assertEqual(plan["action"], "skip")
+
+
+class WindowsPolicyTest(unittest.TestCase):
+    """A new target is a change, never a regression or an unchanged set."""
+
+    def _module(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("snapshot", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        return module
+
+    def test_new_windows_target_is_not_unchanged_and_not_regression(self):
+        module = self._module()
+        mac = module.Asset("macos", NEW_VERSION, OLD_SHA256,
+                           f"{NIGHTLY}/WezTerm-macos-nightly.zip")
+        win = module.Asset("windows-x86_64", NEW_VERSION, OLD_SHA256,
+                           f"{NIGHTLY}/WezTerm-windows-nightly.zip")
+        module.check_no_regression([mac], [mac, win])
+        with tempfile.TemporaryDirectory() as work:
+            base = Path(work) / "base.lock"
+            candidate = Path(work) / "candidate.lock"
+            base.write_text(module.render_lock([mac]), encoding="utf-8")
+            candidate.write_text(module.render_lock([mac, win]), encoding="utf-8")
+            self.assertFalse(module.manifests_unchanged(base, candidate))
+            candidate.write_text(module.render_lock([win, mac]), encoding="utf-8")
+            base.write_text(module.render_lock([mac, win]), encoding="utf-8")
+            self.assertTrue(module.manifests_unchanged(base, candidate))
+
+    def test_windows_regression_and_drop_are_refused(self):
+        module = self._module()
+        url = f"{NIGHTLY}/WezTerm-windows-nightly.zip"
+        old = [module.Asset("windows-x86_64", NEW_VERSION, OLD_SHA256, url)]
+        new = [module.Asset("windows-x86_64", OLD_VERSION, OLD_SHA256, url)]
+        with self.assertRaisesRegex(ValueError, "windows-x86_64 build regressed"):
+            module.check_no_regression(old, new)
+        with self.assertRaisesRegex(ValueError, "drops targets"):
+            module.check_no_regression(old, [])
 
 
 class RegressionGateTest(unittest.TestCase):
