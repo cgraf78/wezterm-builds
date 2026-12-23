@@ -31,7 +31,11 @@ enabled so existing snapshot URLs retain the same files.
    runs the monthly plan for today, including its same-month and unchanged
    skips.
 2. The workflow fetches the current official nightlies for the targets in the
-   base manifest and verifies the publisher's checksums. It checks the
+   base manifest and verifies the publisher's checksums. Required targets a
+   base predates (currently the Windows portable ZIP, `windows-x86_64`) are
+   seeded into the capture, so the first snapshot after a target is added
+   differs from its base and is never skipped as unchanged; later captures
+   carry it from the manifest like every other target. It checks the
    package versions and carries forward the Arch package and its signature
    because Arch publishes its own build. The result is a draft release. Turn
    off `create_draft` for a verification run that leaves GitHub releases alone,

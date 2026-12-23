@@ -27,6 +27,11 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 DEB_TARGET = re.compile(r"(debian|ubuntu)([0-9]+(?:\.[0-9]+)?)-(x86_64|arm64)")
 RPM_TARGET = re.compile(r"((?:centos|fedora)[0-9]+)-x86_64")
 ARCH_PACKAGE = re.compile(r"wezterm-[A-Za-z0-9._-]+-[0-9]+-x86_64\.pkg\.tar\.zst")
+# Nightly targets every capture must contain even when the base snapshot
+# predates them. Once a published base carries the target, the manifest row
+# drives capture as usual; this declaration only seeds the first capture and
+# refuses a later base that silently dropped the target.
+REQUIRED_NIGHTLY = (("windows-x86_64", "WezTerm-windows-nightly.zip"),)
 
 
 @dataclass(frozen=True)
@@ -65,6 +70,8 @@ def check_groups(rows: list[Asset]) -> None:
         names = {row.name for row in assets}
         if target == "macos":
             expected = {"WezTerm-macos-nightly.zip"}
+        elif target == "windows-x86_64":
+            expected = {"WezTerm-windows-nightly.zip"}
         elif target == "arch-x86_64":
             packages = [name for name in names if ARCH_PACKAGE.fullmatch(name)]
             if len(packages) != 1:
@@ -222,10 +229,53 @@ def mac_version(path: Path) -> str:
     return matching[0][len(prefix) : -len(binary)]
 
 
+def windows_version(path: Path) -> str:
+    """Find the build in the publisher's portable ZIP layout, extracting nothing.
+
+    Every entry must live under the single versioned top directory and the
+    CLI/GUI executables must both be present there, so a renamed, split, or
+    traversal-bearing archive is refused rather than recorded.
+    """
+    prefix = "WezTerm-windows-"
+    with zipfile.ZipFile(path) as archive:
+        infos = archive.infolist()
+    names = [info.filename for info in infos]
+    if any((info.external_attr >> 16) & 0o170000 == 0o120000 for info in infos):
+        raise ValueError(f"{path.name}: symlink entries are not portable")
+    if len(names) != len(set(names)):
+        raise ValueError(f"{path.name}: duplicate entries in Windows ZIP")
+    matching = [
+        name
+        for name in names
+        if name.startswith(prefix) and name.endswith("/wezterm.exe")
+    ]
+    if len(matching) != 1:
+        raise ValueError(f"{path.name}: expected one versioned Windows directory")
+    directory = matching[0][: -len("wezterm.exe")]
+    version = directory[len(prefix) : -1]
+    if not VERSION.fullmatch(version):
+        raise ValueError(f"{path.name}: invalid WezTerm build {version!r}")
+    if f"{directory}wezterm-gui.exe" not in names:
+        raise ValueError(f"{path.name}: expected CLI and GUI executables")
+    for name in names:
+        parts = name.split("/")
+        if (
+            not name.startswith(directory)
+            or "\\" in name
+            or name.startswith("/")
+            or ".." in parts
+            or "" in parts[:-1]
+        ):
+            raise ValueError(f"{path.name}: entry outside the versioned directory: {name!r}")
+    return version
+
+
 def embedded_version(row: Asset, path: Path) -> str:
     """Read an upstream build and confirm the native identity for its target."""
     if row.target == "macos":
         version = mac_version(path)
+    elif row.target == "windows-x86_64":
+        version = windows_version(path)
     elif match := DEB_TARGET.fullmatch(row.target):
         arch = "amd64" if match[3] == "x86_64" else "arm64"
         info = (
@@ -297,11 +347,24 @@ def capture(
         raise ValueError(f"output already exists: {output}")
 
     old_rows = read_manifest(base_manifest)
-    digests = nightly_digests([row for row in old_rows if row.target != "arch-x86_64"], metadata)
+    present = {row.target for row in old_rows}
+    # Seed required targets the base predates (or dropped): placeholder
+    # version/checksum are replaced from the verified download below, and
+    # regression gating still compares against the real base rows only, so
+    # a genuinely new target has no prior build to regress from.
+    seed_rows = [
+        Asset(target, "00000000-000000-00000000", "0" * 64, f"{NIGHTLY_URL}/{name}")
+        for target, name in REQUIRED_NIGHTLY
+        if target not in present
+    ]
+    fetch_rows = old_rows + seed_rows
+    digests = nightly_digests(
+        [row for row in fetch_rows if row.target != "arch-x86_64"], metadata
+    )
     rows = []
     with tempfile.TemporaryDirectory(prefix=".snapshot-", dir=output.parent) as temporary:
         staging = Path(temporary)
-        for old in old_rows:
+        for old in fetch_rows:
             destination = staging / old.name
             if old.target == "arch-x86_64":
                 # Keep the exact signed Arch pair even after mirrors retire it.
