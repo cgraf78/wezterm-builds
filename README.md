@@ -12,8 +12,14 @@ package files. One release can contain different WezTerm builds because the
 publisher builds each platform independently.
 
 Keep published tags and files in place. When a set changes, use a new tag
-such as `snapshot-YYYYMMDD` or `snapshot-YYYYMMDD-2`. There is no scheduled
-capture and no automatic change to a consumer's pin.
+such as `snapshot-YYYYMMDD` or `snapshot-YYYYMMDD-2`. A scheduled workflow
+captures and publishes a fresh snapshot monthly (05:17 UTC on the 23rd, with an idempotent retry on the 26th);
+it skips a month that already has a published snapshot (verifying that
+release before reporting success), skips an upstream set identical to the
+base, and fails without publishing when capture or pre-publish verification
+fails. A post-publish verification failure alarms instead: the release is
+already immutable, so it must not be adopted until inspected. Publication never changes a consumer's pin: adoption
+stays a maintainer decision, repinning as described below.
 Keep GitHub's [immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases)
 enabled so existing snapshot URLs retain the same files.
 
@@ -21,17 +27,21 @@ enabled so existing snapshot URLs retain the same files.
 
 1. Open **Actions → Capture WezTerm snapshot → Run workflow**. Enter an
    unused tag and leave `base_tag` empty to use the latest published snapshot.
-   `base_tag` can also name a specific earlier release.
+   `base_tag` can also name a specific earlier release. Leaving `tag` empty
+   runs the monthly plan for today, including its same-month and unchanged
+   skips.
 2. The workflow fetches the current official nightlies for the targets in the
    base manifest and verifies the publisher's checksums. It checks the
    package versions and carries forward the Arch package and its signature
    because Arch publishes its own build. The result is a draft release. Turn
-   off `create_draft` for a verification run that leaves GitHub releases alone.
+   off `create_draft` for a verification run that leaves GitHub releases alone,
+   or turn on `publish` to publish the verified draft in the same run, as the
+   scheduled monthly run does.
 3. After the workflow succeeds and confirms the uploaded asset inventory and
    digests, review the embedded versions and test the candidates you will use.
-   Confirm the draft targets the commit shown in the workflow summary, then
-   publish it to make its URLs available to Shdeps. Consumers stay on their
-   existing release until you repin.
+   For a draft, confirm it targets the commit shown in the workflow summary,
+   then publish it to make its URLs available to Shdeps. Consumers stay on
+   their existing release until you repin.
 
 The same workflow can be started from a shell:
 
@@ -50,7 +60,9 @@ stops before creating a draft. Rerun after the assets are available and the
 split packages agree on a version.
 If GitHub interrupts the upload, a partial draft may remain. Inspect or
 discard that draft before retrying the same tag. The workflow refuses to
-overwrite an existing draft, release, or tag.
+overwrite an existing draft, release, or tag. A leftover draft from the
+current month also blocks the scheduled monthly run, visibly, until it is
+published or discarded.
 
 ## Move or roll back the dotfiles pin
 
@@ -110,8 +122,13 @@ existing package and signature. To advance Arch, stage a candidate locally,
 replace the old pair with the new packages from Arch, and verify the new
 signature using `pacman-key --verify SIGNATURE PACKAGE` on an updated Arch
 host with its official keyring. Update the two manifest rows and checksums,
-then stage a new release and use it as the next base. Shdeps continues to
-verify the exact bytes and passes the detached signature to pacman.
+then publish the refresh under a tag that advances past the latest published
+snapshot (a same-date `-N` revision or a newer date), as a non-prerelease
+immutable release. Only then does it become the next monthly base; a
+backdated, draft, prerelease, or non-immutable refresh is ignored or blocks
+the monthly run, and monthly captures keep carrying the old Arch pair.
+Shdeps continues to verify the exact bytes and passes the detached
+signature to pacman.
 
 ## Upstream notices
 
