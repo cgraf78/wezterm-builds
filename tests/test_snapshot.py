@@ -269,3 +269,228 @@ class SnapshotTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MonthlyPlanTest(unittest.TestCase):
+    """Exercise the scheduled monthly policy through the actual CLI."""
+
+    def plan(self, releases, day):
+        with tempfile.TemporaryDirectory() as work:
+            inventory = Path(work) / "releases.json"
+            inventory.write_text(json.dumps(releases), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "plan", "--releases", str(inventory),
+                 "--date", day],
+                capture_output=True, text=True, check=False,
+            )
+        return result.returncode, json.loads(result.stdout)
+
+    @staticmethod
+    def release(tag, *, draft=False, immutable=True):
+        return {"tag_name": tag, "draft": draft, "immutable": immutable,
+                "published_at": None if draft else "2026-11-22T02:04:34Z"}
+
+    def test_captures_with_latest_tag_as_base_not_latest_published(self):
+        code, plan = self.plan(
+            [self.release("snapshot-20261121"), self.release("snapshot-20261001-2")],
+            "2026-12-23",
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(plan, {"action": "capture", "tag": "snapshot-20261223",
+                                "base_tag": "snapshot-20261121",
+                                "latest_tag": "snapshot-20261121"})
+
+    def test_revision_orders_after_bare_tag(self):
+        code, plan = self.plan(
+            [self.release("snapshot-20261121"), self.release("snapshot-20261121-2")],
+            "2026-12-23",
+        )
+        self.assertEqual(plan["base_tag"], "snapshot-20261121-2")
+
+    def test_same_month_published_snapshot_skips(self):
+        code, plan = self.plan([self.release("snapshot-20261223")], "2026-12-31")
+        self.assertEqual(code, 0)
+        self.assertEqual(plan["action"], "skip")
+        self.assertEqual(plan["existing_tag"], "snapshot-20261223")
+
+    def test_same_month_draft_blocks(self):
+        code, plan = self.plan(
+            [self.release("snapshot-20261121"),
+             self.release("snapshot-20261201", draft=True)],
+            "2026-12-01",
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(plan["action"], "blocked")
+
+    def test_non_immutable_or_unrelated_releases_are_not_bases(self):
+        code, plan = self.plan(
+            [self.release("snapshot-20261121", immutable=False),
+             self.release("v1.0")],
+            "2026-12-01",
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(plan["action"], "blocked")
+
+    def test_unchanged_manifests_compare_by_row_set(self):
+        with tempfile.TemporaryDirectory() as work:
+            row = (f"macos {NEW_VERSION} {OLD_SHA256} "
+                   f"{NIGHTLY}/WezTerm-macos-nightly.zip\n")
+            base = Path(work) / "base.lock"
+            candidate = Path(work) / "candidate.lock"
+            base.write_text("# header\n" + row, encoding="utf-8")
+            candidate.write_text(row, encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "unchanged",
+                 "--base-manifest", str(base),
+                 "--candidate-manifest", str(candidate)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {"unchanged": True})
+            candidate.write_text(row.replace(NEW_VERSION, OLD_VERSION), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "unchanged",
+                 "--base-manifest", str(base),
+                 "--candidate-manifest", str(candidate)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(json.loads(result.stdout), {"unchanged": False})
+
+
+class ManualPlanTest(unittest.TestCase):
+    """Explicit dispatch tags keep maintainer control within the same policy."""
+
+    def plan(self, releases, *extra):
+        with tempfile.TemporaryDirectory() as work:
+            inventory = Path(work) / "releases.json"
+            inventory.write_text(json.dumps(releases), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "plan", "--releases", str(inventory),
+                 "--date", "2026-12-23", *extra],
+                capture_output=True, text=True, check=False,
+            )
+        return result.returncode, json.loads(result.stdout)
+
+    def test_explicit_tag_same_month_as_published_still_captures(self):
+        code, plan = self.plan(
+            [MonthlyPlanTest.release("snapshot-20261201")],
+            "--tag", "snapshot-20261223",
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(plan["base_tag"], "snapshot-20261201")
+
+    def test_explicit_tag_collision_blocks(self):
+        code, plan = self.plan(
+            [MonthlyPlanTest.release("snapshot-20261223", draft=True)],
+            "--tag", "snapshot-20261223",
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(plan["action"], "blocked")
+
+    def test_requested_base_must_be_published_immutable(self):
+        code, plan = self.plan(
+            [MonthlyPlanTest.release("snapshot-20261121")],
+            "--tag", "snapshot-20261223", "--base-tag", "snapshot-20261001",
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(plan["action"], "blocked")
+
+
+class OrderingAndGuardTest(unittest.TestCase):
+    """Tag ordering and dispatch guards keep published > pin monotonic."""
+
+    def plan(self, releases, day, *extra):
+        with tempfile.TemporaryDirectory() as work:
+            inventory = Path(work) / "releases.json"
+            inventory.write_text(json.dumps(releases), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "plan", "--releases", str(inventory),
+                 "--date", day, *extra],
+                capture_output=True, text=True, check=False,
+            )
+        return result.returncode, json.loads(result.stdout)
+
+    def test_revision_one_is_not_a_valid_tag(self):
+        code, plan = self.plan(
+            [MonthlyPlanTest.release("snapshot-20261121")],
+            "2026-12-23", "--tag", "snapshot-20261223-1",
+        )
+        self.assertNotEqual(code, 0)
+
+    def test_revision_orders_numerically_and_date_dominates(self):
+        _, plan = self.plan(
+            [MonthlyPlanTest.release("snapshot-20261121-2"),
+             MonthlyPlanTest.release("snapshot-20261121-10"),
+             MonthlyPlanTest.release("snapshot-20261120-99")],
+            "2026-12-23",
+        )
+        self.assertEqual(plan["base_tag"], "snapshot-20261121-10")
+
+    def test_future_dispatch_tag_blocks(self):
+        code, plan = self.plan(
+            [MonthlyPlanTest.release("snapshot-20261121")],
+            "2026-12-23", "--tag", "snapshot-20271223",
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(plan["action"], "blocked")
+
+    def test_backdated_dispatch_tag_blocks(self):
+        code, plan = self.plan(
+            [MonthlyPlanTest.release("snapshot-20261223")],
+            "2026-12-24", "--tag", "snapshot-20261121-2",
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(plan["action"], "blocked")
+
+    def test_recent_latest_snapshot_skips_monthly(self):
+        code, plan = self.plan(
+            [MonthlyPlanTest.release("snapshot-20261220")], "2027-01-05",
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(plan["action"], "skip")
+
+
+class RegressionGateTest(unittest.TestCase):
+    def test_embedded_version_regression_is_refused(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("snapshot", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        url = f"{NIGHTLY}/WezTerm-macos-nightly.zip"
+        old = [module.Asset("macos", NEW_VERSION, OLD_SHA256, url)]
+        new = [module.Asset("macos", OLD_VERSION, OLD_SHA256, url)]
+        with self.assertRaisesRegex(ValueError, "regressed"):
+            module.check_no_regression(old, new)
+        module.check_no_regression(new, old)
+
+
+class PublishedDefinitionTest(unittest.TestCase):
+    def plan(self, releases):
+        with tempfile.TemporaryDirectory() as work:
+            inventory = Path(work) / "releases.json"
+            inventory.write_text(json.dumps(releases), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "plan", "--releases", str(inventory),
+                 "--date", "2026-12-23"],
+                capture_output=True, text=True, check=False,
+            )
+        return result.returncode, json.loads(result.stdout)
+
+    def test_prerelease_snapshot_blocks(self):
+        release = MonthlyPlanTest.release("snapshot-20261201")
+        release["prerelease"] = True
+        code, plan = self.plan([release])
+        self.assertEqual((code, plan["action"]), (1, "blocked"))
+
+    def test_malformed_snapshot_tag_blocks(self):
+        code, plan = self.plan([MonthlyPlanTest.release("snapshot-20261201-1")])
+        self.assertEqual((code, plan["action"]), (1, "blocked"))
+
+    def test_non_immutable_snapshot_blocks_not_ignored(self):
+        code, plan = self.plan(
+            [MonthlyPlanTest.release("snapshot-20261201", immutable=False),
+             MonthlyPlanTest.release("snapshot-20261121")]
+        )
+        self.assertEqual((code, plan["action"]), (1, "blocked"))

@@ -1,11 +1,16 @@
 name: Capture WezTerm snapshot
 
 on:
+  # Monthly snapshot: capture the current upstream nightlies and publish.
+  # Adoption is never automatic; consumers repin on the maintainer's word.
+  schedule:
+    - cron: '17 5 23 * *'
+    # Idempotent retry: same-month/unchanged skips make a second attempt safe.
+    - cron: '17 5 26 * *'
   workflow_dispatch:
     inputs:
       tag:
-        description: New snapshot tag (snapshot-YYYYMMDD or snapshot-YYYYMMDD-N)
-        required: true
+        description: New snapshot tag (snapshot-YYYYMMDD or snapshot-YYYYMMDD-N); empty plans the monthly snapshot for today
         type: string
       base_tag:
         description: Published snapshot to use as the base (defaults to the latest published snapshot)
@@ -14,12 +19,17 @@ on:
         description: Stage a draft release after verification
         type: boolean
         default: true
+      publish:
+        description: Publish the staged draft after verification (scheduled runs always publish)
+        type: boolean
+        default: false
 
 permissions: {}
 
 concurrency:
-  group: wezterm-snapshot-${{ inputs.tag }}
+  group: wezterm-snapshot
   cancel-in-progress: false
+  queue: max
 
 jobs:
   snapshot:
@@ -31,52 +41,127 @@ jobs:
     defaults:
       run:
         shell: bash
-    env:
-      SNAPSHOT_TAG: ${{ inputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Check tag availability and download the base manifest
+      - name: Resolve the snapshot plan
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REQUESTED_TAG: ${{ inputs.tag }}
           REQUESTED_BASE_TAG: ${{ inputs.base_tag }}
+          CREATE_DRAFT: ${{ inputs.create_draft }}
+          PUBLISH: ${{ inputs.publish }}
         run: |
-          valid_tag() {
-            [[ $1 =~ ^snapshot-([0-9]{4})([0-9]{2})([0-9]{2})(-[1-9][0-9]*)?$ ]] &&
-              date -u -d "${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]}" >/dev/null 2>&1
-          }
-          if ! valid_tag "$SNAPSHOT_TAG" ||
-            { [[ -n $REQUESTED_BASE_TAG ]] && ! valid_tag "$REQUESTED_BASE_TAG"; }; then
-            printf 'Use a valid date in snapshot-YYYYMMDD or snapshot-YYYYMMDD-N.\n' >&2
+          if [[ $EVENT_NAME == schedule ]]; then
+            auto=true
+            publish=true
+            create_draft=true
+          elif [[ -z $REQUESTED_TAG ]]; then
+            # A dispatch without a tag exercises the monthly plan for today.
+            auto=true
+            publish=$PUBLISH
+            create_draft=$CREATE_DRAFT
+          else
+            auto=false
+            publish=$PUBLISH
+            create_draft=$CREATE_DRAFT
+          fi
+          if [[ $publish == true && $create_draft != true ]]; then
+            printf 'publish requires create_draft so assets verify before publication.\n' >&2
             exit 1
           fi
 
-          releases=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100")
-          release_exists=$(jq --arg tag "$SNAPSHOT_TAG" 'any(.[][]; .tag_name == $tag)' <<< "$releases")
-          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$SNAPSHOT_TAG" --jq '.[].ref')
-          if [[ $release_exists == true ]] || grep -Fxq -- "refs/tags/$SNAPSHOT_TAG" <<< "$refs"; then
-            printf 'A release or Git tag already exists for %s.\n' "$SNAPSHOT_TAG" >&2
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq '[.[][]]' > "$RUNNER_TEMP/releases.json"
+          plan_args=(--releases "$RUNNER_TEMP/releases.json" --date "$(date -u +%F)")
+          if [[ $auto == false ]]; then
+            plan_args+=(--tag "$REQUESTED_TAG")
+            if [[ -n $REQUESTED_BASE_TAG ]]; then
+              plan_args+=(--base-tag "$REQUESTED_BASE_TAG")
+            fi
+          elif [[ -n $REQUESTED_BASE_TAG ]]; then
+            printf 'base_tag only applies with an explicit tag.\n' >&2
             exit 1
           fi
-
-          base_tag=$(jq -r --arg requested "$REQUESTED_BASE_TAG" '
-            [.[][] | select(.draft == false and .published_at != null and .immutable == true) |
-              select(.tag_name | test("^snapshot-[0-9]{8}(-[1-9][0-9]*)?$")) |
-              select($requested == "" or .tag_name == $requested)] |
-            max_by(.published_at).tag_name // empty
-          ' <<< "$releases")
-          if ! valid_tag "$base_tag"; then
-            printf 'No published immutable base matches the request. Publish the initial snapshot with immutable releases enabled first.\n' >&2
+          set +e
+          plan=$(python3 scripts/snapshot.py plan "${plan_args[@]}")
+          plan_status=$?
+          set -e
+          printf '%s\n' "$plan"
+          action=$(jq -r .action <<< "$plan")
+          if [[ $action == blocked || $plan_status -ne 0 ]]; then
+            printf 'Snapshot plan blocked: %s\n' "$(jq -r .reason <<< "$plan")" >&2
+            exit 1
+          fi
+          {
+            printf 'AUTO=%s\n' "$auto"
+            printf 'PUBLISH=%s\n' "$publish"
+            printf 'CREATE_DRAFT=%s\n' "$create_draft"
+          } >> "$GITHUB_ENV"
+          if [[ $action == skip ]]; then
+            # A prior run may have published but failed post-publish
+            # verification; never report success over an unverified release.
+            existing=$(jq -r .existing_tag <<< "$plan")
+            release=$(jq -cer --arg tag "$existing" \
+              '.[] | select(.tag_name == $tag)' "$RUNNER_TEMP/releases.json")
+            jq -e '.draft == false and .immutable == true and .prerelease == false
+              and .published_at != null
+              and ([.assets[] | select(.state != "uploaded")] | length == 0)' \
+              <<< "$release" >/dev/null || {
+              printf 'Existing snapshot %s is not a verified immutable release.\n' "$existing" >&2
+              exit 1
+            }
+            gh release download "$existing" --repo "$GITHUB_REPOSITORY" \
+              --pattern SHA256SUMS --output "$RUNNER_TEMP/existing-SHA256SUMS"
+            expected=$(awk '{ print "sha256:" $1 "  " $2 }' \
+              "$RUNNER_TEMP/existing-SHA256SUMS" | sort)
+            uploaded=$(jq -r '.assets[] | "\(.digest)  \(.name)"' <<< "$release" | sort)
+            while IFS= read -r line; do
+              grep -Fxq -- "$line" <<< "$uploaded" || {
+                printf 'Existing snapshot %s asset digest mismatch: %s\n' "$existing" "$line" >&2
+                exit 1
+              }
+            done <<< "$expected"
+            asset_count=$(jq '.assets | length' <<< "$release")
+            sums_count=$(wc -l < "$RUNNER_TEMP/existing-SHA256SUMS")
+            if [[ $asset_count -ne $((sums_count + 5)) ]]; then
+              printf 'Existing snapshot %s has %s assets, expected %s.\n' \
+                "$existing" "$asset_count" "$((sums_count + 5))" >&2
+              exit 1
+            fi
+            printf 'SKIP=true\n' >> "$GITHUB_ENV"
+            printf '## Monthly snapshot skipped\n\n%s. Existing release verified immutable with matching digests.\n' \
+              "$(jq -r .reason <<< "$plan")" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          tag=$(jq -r .tag <<< "$plan")
+          base_tag=$(jq -r .base_tag <<< "$plan")
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq '.[].ref')
+          if grep -Fxq -- "refs/tags/$tag" <<< "$refs"; then
+            printf 'A Git tag already exists for %s.\n' "$tag" >&2
             exit 1
           fi
           gh release download "$base_tag" --repo "$GITHUB_REPOSITORY" \
             --pattern snapshot.lock --output "$RUNNER_TEMP/base-snapshot.lock"
+          latest_tag=$(jq -r .latest_tag <<< "$plan")
+          if [[ $latest_tag != "$base_tag" ]]; then
+            gh release download "$latest_tag" --repo "$GITHUB_REPOSITORY" \
+              --pattern snapshot.lock --output "$RUNNER_TEMP/latest-snapshot.lock"
+          else
+            cp "$RUNNER_TEMP/base-snapshot.lock" "$RUNNER_TEMP/latest-snapshot.lock"
+          fi
           gh api repos/wezterm/wezterm/releases/tags/nightly > "$RUNNER_TEMP/nightly.json"
-          printf 'BASE_TAG=%s\n' "$base_tag" >> "$GITHUB_ENV"
+          {
+            printf 'SNAPSHOT_TAG=%s\n' "$tag"
+            printf 'BASE_TAG=%s\n' "$base_tag"
+            printf 'LATEST_TAG=%s\n' "$latest_tag"
+          } >> "$GITHUB_ENV"
 
       - name: Install package inspection tools and run tests
+        if: env.SKIP != 'true'
         run: |
           if ! command -v rpm >/dev/null; then
             sudo apt-get update
@@ -85,11 +170,15 @@ jobs:
           python3 -m unittest discover -s tests
 
       - name: Capture and verify the snapshot
+        if: env.SKIP != 'true'
         run: |
           snapshot_dir=$RUNNER_TEMP/wezterm-snapshot
           python3 scripts/snapshot.py capture --base-manifest "$RUNNER_TEMP/base-snapshot.lock" \
             --nightly-metadata "$RUNNER_TEMP/nightly.json" \
             --base-tag "$BASE_TAG" --tag "$SNAPSHOT_TAG" --output "$snapshot_dir"
+          python3 scripts/snapshot.py regression \
+            --base-manifest "$RUNNER_TEMP/latest-snapshot.lock" \
+            --candidate-manifest "$snapshot_dir/snapshot.lock"
           cd "$snapshot_dir"
           sha256sum --check --strict SHA256SUMS
           {
@@ -100,12 +189,48 @@ jobs:
             awk '!/^#/ && NF { print $1, $2 }' snapshot.lock | sort -u
             printf '```\n'
           } >> "$GITHUB_STEP_SUMMARY"
+          if [[ $AUTO == true ]]; then
+            unchanged=$(python3 "$GITHUB_WORKSPACE/scripts/snapshot.py" unchanged \
+              --base-manifest "$RUNNER_TEMP/base-snapshot.lock" \
+              --candidate-manifest "$snapshot_dir/snapshot.lock" | jq -r .unchanged)
+            if [[ $unchanged == true ]]; then
+              printf 'SKIP=true\n' >> "$GITHUB_ENV"
+              printf 'Upstream assets are unchanged since `%s`; not publishing a duplicate snapshot.\n' \
+                "$BASE_TAG" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
 
-      - name: Stage a draft release for review
-        if: inputs.create_draft
+      - name: Stage a draft release
+        if: env.SKIP != 'true' && env.CREATE_DRAFT == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |-
+          # Re-validate the plan after the capture window: a snapshot
+          # published outside this workflow meanwhile must not be duplicated
+          # or regressed against a stale base.
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq '[.[][]]' > "$RUNNER_TEMP/releases-recheck.json"
+          recheck_args=(--releases "$RUNNER_TEMP/releases-recheck.json" --date "$(date -u +%F)")
+          if [[ $AUTO != true ]]; then
+            recheck_args+=(--tag "$SNAPSHOT_TAG" --base-tag "$BASE_TAG")
+          fi
+          set +e
+          recheck=$(python3 scripts/snapshot.py plan "${recheck_args[@]}")
+          recheck_status=$?
+          set -e
+          printf '%s\n' "$recheck"
+          if [[ $recheck_status -ne 0 || $(jq -r .action <<< "$recheck") != capture ||
+                $(jq -r .tag <<< "$recheck") != "$SNAPSHOT_TAG" ||
+                $(jq -r .base_tag <<< "$recheck") != "$BASE_TAG" ]]; then
+            if [[ $AUTO == true && $(jq -r .action <<< "$recheck") == skip ]]; then
+              printf 'SKIP=true\n' >> "$GITHUB_ENV"
+              printf 'Snapshot plan changed during capture (%s); not publishing a duplicate.\n' \
+                "$(jq -r .reason <<< "$recheck")" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            printf 'Snapshot plan changed during capture: %s\n' "$recheck" >&2
+            exit 1
+          fi
           # A maintainer can create a release outside this workflow during capture.
           releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
           refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$SNAPSHOT_TAG" --jq '.[].ref')
@@ -114,19 +239,23 @@ jobs:
             exit 1
           fi
 
-          notes=$(printf "WezTerm snapshot captured from the original publishers using \`%s\` as the base.\n\n\`snapshot.lock\` records asset provenance and \`SHA256SUMS\` verifies the original files.\n" "$BASE_TAG")
+          versions=$(awk '!/^#/ && NF { print "- " $1 " " $2 }' "$RUNNER_TEMP/wezterm-snapshot/snapshot.lock" | sort -u)
+          notes=$(printf "WezTerm snapshot captured from the original publishers using \`%s\` as the base. Publication is not adoption: consumer pins move only on maintainer review.\n\nEmbedded versions by target (the Arch pair is carried forward until manually refreshed):\n\n%s\n\n\`snapshot.lock\` records asset provenance and \`SHA256SUMS\` verifies the original files.\n" "$BASE_TAG" "$versions")
           files=("$RUNNER_TEMP/wezterm-snapshot/"* LICENSE.md licenses/LICENSE_OFL.txt licenses/LICENSE_POWERLINE_EXTRA.txt)
+          title="WezTerm desktop snapshot ${SNAPSHOT_TAG#snapshot-}"
           gh release create "$SNAPSHOT_TAG" "${files[@]}" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
-            --title "$SNAPSHOT_TAG" --notes "$notes" >> "$GITHUB_STEP_SUMMARY"
+            --title "$title" --notes "$notes" >> "$GITHUB_STEP_SUMMARY"
 
           release_id=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
             jq -er --arg tag "$SNAPSHOT_TAG" '[.[][] | select(.tag_name == $tag and .draft)] | if length == 1 then .[0].id else error("expected one draft") end')
+          printf 'RELEASE_ID=%s\n' "$release_id" >> "$GITHUB_ENV"
           uploaded=$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" |
             jq -er --arg commit "$GITHUB_SHA" '
-              if .target_commitish == $commit then
-                .assets[] | select(.state == "uploaded") | "\(.digest)  \(.name)"
-              else error("draft targets the wrong commit") end
+              if .target_commitish == $commit
+                and ([.assets[] | select(.state != "uploaded")] | length == 0) then
+                .assets[] | "\(.digest)  \(.name)"
+              else error("draft targets the wrong commit or has incomplete assets") end
             ' | sort)
           expected=$(for file in "${files[@]}"; do
             sum=$(sha256sum "$file")
@@ -136,3 +265,65 @@ jobs:
             printf 'Draft asset inventory or digests do not match the verified snapshot.\n' >&2
             exit 1
           fi
+          printf '%s\n' "$expected" > "$RUNNER_TEMP/expected-assets.txt"
+
+      - name: Publish the verified snapshot
+        if: env.SKIP != 'true' && env.PUBLISH == 'true'
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Best-effort pre-check: the setting endpoint needs admin scope the
+          # workflow token may not have; post-publish verification below and
+          # the probe's immutable requirement are the load-bearing checks.
+          if setting=$(gh api "repos/$GITHUB_REPOSITORY/immutable-releases" 2>/dev/null); then
+            if [[ $(jq -r .enabled <<< "$setting") != true ]]; then
+              printf 'Immutable releases are disabled; refusing to publish.\n' >&2
+              exit 1
+            fi
+          fi
+          # Re-verify the exact draft by ID immediately before publishing so
+          # a deleted/recreated draft cannot be published unverified.
+          draft=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID")
+          jq -e --arg tag "$SNAPSHOT_TAG" --arg commit "$GITHUB_SHA" '
+            .tag_name == $tag and .draft == true and .target_commitish == $commit
+            and ([.assets[] | select(.state != "uploaded")] | length == 0)
+          ' <<< "$draft" >/dev/null || {
+            printf 'Draft %s changed since verification; refusing to publish.\n' "$SNAPSHOT_TAG" >&2
+            exit 1
+          }
+          uploaded=$(jq -r '.assets[] | "\(.digest)  \(.name)"' <<< "$draft" | sort)
+          if [[ $uploaded != "$(cat "$RUNNER_TEMP/expected-assets.txt")" ]]; then
+            printf 'Draft asset inventory changed since verification.\n' >&2
+            exit 1
+          fi
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" \
+            -F draft=false -F prerelease=false > "$RUNNER_TEMP/published.json"
+          published=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID")
+          jq -e --arg tag "$SNAPSHOT_TAG" '
+            .tag_name == $tag and .draft == false and .prerelease == false
+            and .published_at != null
+            and ([.assets[] | select(.state != "uploaded")] | length == 0)
+          ' <<< "$published" >/dev/null || {
+            printf 'Release %s did not publish cleanly.\n' "$SNAPSHOT_TAG" >&2
+            exit 1
+          }
+          if [[ $(jq -r .immutable <<< "$published") != true ]]; then
+            printf 'ALARM: release %s published but is not immutable; enable immutable releases and do not adopt it.\n' \
+              "$SNAPSHOT_TAG" >&2
+            exit 1
+          fi
+          uploaded=$(jq -r '.assets[] | "\(.digest)  \(.name)"' <<< "$published" | sort)
+          if [[ $uploaded != "$(cat "$RUNNER_TEMP/expected-assets.txt")" ]]; then
+            printf 'Published asset inventory or digests do not match the verified snapshot.\n' >&2
+            exit 1
+          fi
+          tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$SNAPSHOT_TAG" --jq .object.sha)
+          if [[ $tag_sha != "$GITHUB_SHA" ]]; then
+            printf 'Tag %s points at %s, not the workflow commit %s.\n' \
+              "$SNAPSHOT_TAG" "$tag_sha" "$GITHUB_SHA" >&2
+            exit 1
+          fi
+          printf 'Published `%s` with %s verified assets.\n' \
+            "$SNAPSHOT_TAG" "$(wc -l < "$RUNNER_TEMP/expected-assets.txt")" \
+            >> "$GITHUB_STEP_SUMMARY"

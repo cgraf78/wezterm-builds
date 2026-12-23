@@ -21,7 +21,7 @@ NIGHTLY_URL = "https://github.com/wezterm/wezterm/releases/download/nightly"
 RELEASE_URL = "https://github.com/cgraf78/wezterm-builds/releases/download"
 ARCH_URL = "https://geo.mirror.pkgbuild.com/extra/os/x86_64"
 RPM_NAMES = ("wezterm", "wezterm-common", "wezterm-gui", "wezterm-mux-server")
-TAG = re.compile(r"snapshot-([0-9]{4})([0-9]{2})([0-9]{2})(?:-[1-9][0-9]*)?")
+TAG = re.compile(r"snapshot-([0-9]{4})([0-9]{2})([0-9]{2})(?:-([2-9]|[1-9][0-9]+))?")
 VERSION = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{8}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 DEB_TARGET = re.compile(r"(debian|ubuntu)([0-9]+(?:\.[0-9]+)?)-(x86_64|arm64)")
@@ -49,7 +49,7 @@ def check_tag(tag: str) -> str:
     if match is None:
         raise ValueError(f"invalid snapshot tag {tag!r}; expected snapshot-YYYYMMDD[-N]")
     try:
-        date(*(int(part) for part in match.groups()))
+        date(*(int(part) for part in match.groups()[:3]))
     except ValueError as error:
         raise ValueError(f"invalid date in snapshot tag {tag!r}") from error
     return tag
@@ -264,6 +264,27 @@ def embedded_version(row: Asset, path: Path) -> str:
     return version
 
 
+def check_no_regression(old_rows: list[Asset], rows: list[Asset]) -> None:
+    """Refuse a snapshot whose embedded build regresses for any target.
+
+    Embedded versions are timestamp-prefixed, so string order is build
+    order. A newer-dated tag containing an older build would break the
+    monotonicity consumers and the notification probe assume.
+    """
+    dropped = {row.target for row in old_rows} - {row.target for row in rows}
+    if dropped:
+        raise ValueError(
+            f"snapshot drops targets present in the base: {', '.join(sorted(dropped))}"
+        )
+    old_versions = {row.target: row.version for row in old_rows}
+    for row in rows:
+        old = old_versions.get(row.target)
+        if old is not None and row.version < old:
+            raise ValueError(
+                f"{row.target} build regressed from {old} to {row.version}"
+            )
+
+
 def capture(
     base_manifest: Path, base_tag: str, tag: str, output: Path, metadata: Path | None = None
 ) -> None:
@@ -293,6 +314,7 @@ def capture(
                     replace(old, version=embedded_version(old, destination), checksum=digest)
                 )
         check_groups(rows)
+        check_no_regression(old_rows, rows)
         (staging / "snapshot.lock").write_text(render_lock(rows), encoding="utf-8")
         sums = "".join(f"{row.checksum}  {row.name}\n" for row in rows)
         (staging / "SHA256SUMS").write_text(sums, encoding="utf-8")
@@ -305,6 +327,162 @@ def capture(
         except OSError:
             output.rmdir()
             raise
+
+
+def tag_key(tag: str) -> tuple[date, int]:
+    """Order snapshot tags by capture date, then revision (bare tag sorts first)."""
+    check_tag(tag)
+    match = TAG.fullmatch(tag)
+    assert match is not None
+    revision = int(match.group(4)) if match.group(4) else 1
+    return date(*(int(part) for part in match.groups()[:3])), revision
+
+
+def monthly_plan(
+    releases: object,
+    today: date,
+    requested_tag: str | None = None,
+    requested_base: str | None = None,
+) -> dict[str, str]:
+    """Decide the scheduled monthly capture from the release inventory.
+
+    Published immutable snapshots are the only usable bases. A snapshot
+    already published in the current calendar month makes the run a no-op,
+    so reruns and retries within the month never duplicate a release. A
+    draft from the current month blocks instead: it is an interrupted or
+    manually staged publication a maintainer must resolve, not overwrite.
+    """
+    if not isinstance(releases, list):
+        raise TypeError("release inventory is not a list")
+    published: list[str] = []
+    drafts: list[str] = []
+    for release in releases:
+        if not isinstance(release, dict):
+            continue
+        tag = release.get("tag_name")
+        if not isinstance(tag, str) or not tag.startswith("snapshot-"):
+            continue
+        try:
+            check_tag(tag)
+        except ValueError:
+            return {
+                "action": "blocked",
+                "reason": f"unparseable snapshot release tag {tag}",
+            }
+        if release.get("draft"):
+            drafts.append(tag)
+        elif not release.get("published_at"):
+            return {
+                "action": "blocked",
+                "reason": f"snapshot release {tag} has no publication time",
+            }
+        elif release.get("immutable") is not True:
+            return {
+                "action": "blocked",
+                "reason": f"published snapshot {tag} is not immutable",
+            }
+        elif release.get("prerelease"):
+            return {
+                "action": "blocked",
+                "reason": f"published snapshot {tag} is marked prerelease",
+            }
+        else:
+            published.append(tag)
+
+    def this_month(tag: str) -> bool:
+        captured, _ = tag_key(tag)
+        return (captured.year, captured.month) == (today.year, today.month)
+
+    if requested_tag is not None:
+        try:
+            check_tag(requested_tag)
+            if requested_base is not None:
+                check_tag(requested_base)
+        except ValueError as error:
+            return {"action": "blocked", "reason": str(error)}
+        if tag_key(requested_tag)[0] > today:
+            return {
+                "action": "blocked",
+                "reason": f"snapshot tag {requested_tag} is dated in the future",
+            }
+        if published and tag_key(requested_tag) <= max(
+            (tag_key(tag) for tag in published)
+        ):
+            return {
+                "action": "blocked",
+                "reason": f"snapshot tag {requested_tag} does not advance past the latest published snapshot",
+            }
+        if requested_tag in published or requested_tag in drafts:
+            return {
+                "action": "blocked",
+                "reason": f"a release or draft already exists for {requested_tag}",
+            }
+        if requested_base is not None:
+            if requested_base not in published:
+                return {
+                    "action": "blocked",
+                    "reason": f"base {requested_base} is not a published immutable snapshot",
+                }
+            base = requested_base
+        elif published:
+            base = max(published, key=tag_key)
+        else:
+            return {"action": "blocked", "reason": "no published immutable base snapshot"}
+        if base == requested_tag:
+            return {"action": "blocked", "reason": "candidate tag must differ from base"}
+        return {
+            "action": "capture",
+            "tag": requested_tag,
+            "base_tag": base,
+            "latest_tag": max(published, key=tag_key) if published else base,
+        }
+
+    current_drafts = sorted((t for t in drafts if this_month(t)), key=tag_key)
+    if current_drafts:
+        return {
+            "action": "blocked",
+            "reason": f"draft snapshot {current_drafts[-1]} already exists this month",
+        }
+    current = sorted((t for t in published if this_month(t)), key=tag_key)
+    if current:
+        return {
+            "action": "skip",
+            "reason": f"{current[-1]} already published this month",
+            "existing_tag": current[-1],
+        }
+    if not published:
+        return {"action": "blocked", "reason": "no published immutable base snapshot"}
+    latest = max(published, key=tag_key)
+    latest_date, _ = tag_key(latest)
+    if latest_date > today:
+        return {
+            "action": "blocked",
+            "reason": f"latest published snapshot {latest} is dated in the future",
+        }
+    if (today - latest_date).days < 21:
+        return {
+            "action": "skip",
+            "reason": f"{latest} is less than 21 days old",
+            "existing_tag": latest,
+        }
+    return {
+        "action": "capture",
+        "tag": f"snapshot-{today:%Y%m%d}",
+        "base_tag": latest,
+        "latest_tag": latest,
+    }
+
+
+def manifests_unchanged(base_manifest: Path, candidate_manifest: Path) -> bool:
+    """Report whether a capture reproduced the base set exactly."""
+    def rows(path: Path) -> list[tuple[str, str, str, str]]:
+        return sorted(
+            (row.target, row.version, row.checksum, row.url)
+            for row in read_manifest(path)
+        )
+
+    return rows(base_manifest) == rows(candidate_manifest)
+
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -320,11 +498,44 @@ def main(argv: list[str] | None = None) -> int:
     lock_command = actions.add_parser("lock", help="print an existing snapshot's consumer lock")
     lock_command.add_argument("--manifest", type=Path, required=True)
     lock_command.add_argument("--tag", required=True)
+    plan_command = actions.add_parser("plan", help="plan the scheduled monthly capture")
+    plan_command.add_argument("--releases", type=Path, required=True)
+    plan_command.add_argument("--date", required=True)
+    plan_command.add_argument("--tag")
+    plan_command.add_argument("--base-tag")
+    unchanged_command = actions.add_parser(
+        "unchanged", help="report whether a candidate manifest matches the base"
+    )
+    unchanged_command.add_argument("--base-manifest", type=Path, required=True)
+    unchanged_command.add_argument("--candidate-manifest", type=Path, required=True)
+    regression_command = actions.add_parser(
+        "regression", help="refuse embedded-version regression against a manifest"
+    )
+    regression_command.add_argument("--base-manifest", type=Path, required=True)
+    regression_command.add_argument("--candidate-manifest", type=Path, required=True)
     args = parser.parse_args(argv)
 
     try:
         if args.action == "capture":
             capture(args.base_manifest, args.base_tag, args.tag, args.output, args.nightly_metadata)
+        elif args.action == "plan":
+            plan = monthly_plan(
+                json.loads(args.releases.read_text(encoding="utf-8")),
+                date.fromisoformat(args.date),
+                args.tag,
+                args.base_tag,
+            )
+            print(json.dumps(plan, sort_keys=True))
+            return 1 if plan["action"] == "blocked" else 0
+        elif args.action == "regression":
+            check_no_regression(
+                read_manifest(args.base_manifest),
+                read_manifest(args.candidate_manifest),
+            )
+            print(json.dumps({"regression": False}, sort_keys=True))
+        elif args.action == "unchanged":
+            unchanged = manifests_unchanged(args.base_manifest, args.candidate_manifest)
+            print(json.dumps({"unchanged": unchanged}, sort_keys=True))
         else:
             sys.stdout.write(render_lock(read_manifest(args.manifest), args.tag))
     except (OSError, TypeError, ValueError, zipfile.BadZipFile) as error:
